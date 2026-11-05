@@ -7,6 +7,7 @@ a.k.a. MIDI-bit - A fitbit for your MIDI keyboard
 See https://github.com/RobCranfill/MIDIbit2
 
 Version 2: Two accumulated times - "practice" and "play".
+2.1: Use EEPROM instead of stupid dev/run mode as before.
 
 For CircuitPython, on the device known as 
 "Adafruit Feather RP2040 with USB Type A Host" (whew!)
@@ -18,12 +19,12 @@ For CircuitPython, on the device known as
      - !!! when in play mode, going back to practice mode doesn't save play value.
      - show more info at startup? 
      - save prac/play mode?
-     - Use NVM instead of filesystem to persist practice time?
 
     Things done, I think:
-     - show message when changing backlight level?
-     - show something when scanning for MIDI
-     - if looking for MIDI, don't timeout and blank the screen? 
+     - Use EEPROM instead of filesystem to persist practice time.
+     - show message when changing backlight level.
+     - show something when scanning for MIDI.
+     - if looking for MIDI, don't timeout and blank the screen.
      - if looking for MIDI and a device gets plugged in, un-blank.
      - erase "Found midi device" message at start.
 
@@ -38,8 +39,6 @@ For CircuitPython, on the device known as
 import board
 import digitalio
 import gc
-import json
-import microcontroller
 import os
 import struct
 import supervisor
@@ -67,7 +66,7 @@ import tft_144_display as display_144
 import midi_state_machine
 # import midibit_defines as DEF
 
-MIDIBIT_VERSION_STRING = "2.0.2"
+MIDIBIT_VERSION_STRING = "2.1.0"
 
 # TODO: how does this affect responsiveness? buffering? what-all??
 MIDI_TIMEOUT = .1
@@ -83,13 +82,13 @@ BG_DIR = "/bmps/"
 MIDI_TRIGGER_SEQ_PREFIX = (67, 67, 67, 63, 65, 65, 65, 62)
 
 # Post-trigger 'command' note
-MIDI_TRIGGER_SEQ_RESET = MIDI_TRIGGER_SEQ_PREFIX + (60,)           # middle C
-# MIDI_TRIGGER_SEQ_TOGGLE_BOOT = MIDI_TRIGGER_SEQ_PREFIX + (62,)     # D above middle C
-MIDI_TRIGGER_SEQ_BACKLIGHT = MIDI_TRIGGER_SEQ_PREFIX + (64,)       # E " " "
-MIDI_TRIGGER_SEQ_TOGGLE_PRACTICE = MIDI_TRIGGER_SEQ_PREFIX + (65,) # F " " " 
+MIDI_TRIGGER_SEQ_RESET           = MIDI_TRIGGER_SEQ_PREFIX + (60,) # middle C
+MIDI_TRIGGER_SEQ_TOGGLE_PRACTICE = MIDI_TRIGGER_SEQ_PREFIX + (62,) # D " " " 
+MIDI_TRIGGER_SEQ_BACKLIGHT       = MIDI_TRIGGER_SEQ_PREFIX + (64,) # E " " "
 
-# This is in-work (ie, it doesn't work)
-MIDI_TRIGGER_SEQ_NEXT_BACKGROUND = MIDI_TRIGGER_SEQ_PREFIX + (67,) # G " " "
+# These either never worked or were a bad idea
+# MIDI_TRIGGER_SEQ_TOGGLE_BOOT = MIDI_TRIGGER_SEQ_PREFIX + (x,)
+# MIDI_TRIGGER_SEQ_NEXT_BACKGROUND = MIDI_TRIGGER_SEQ_PREFIX + (y,)
 
 
 # Indicator colors when looking for MIDI
@@ -98,6 +97,7 @@ ACTIVE_MODE_COLOR = 0x00_00_00
 INACTIVE_MODE_COLOR = 0x80_80_80
 
 
+# TODO: remove? not as useful anymore?
 neopixel_ = neopixel.NeoPixel(board.NEOPIXEL, 1)
 RUN_MODE_COLOR = (128, 0, 0)
 flash_color_ = RUN_MODE_COLOR # FIXME: no longer used
@@ -121,12 +121,14 @@ def show_total_time(disp, practice, play):
 
 
 def write_u32(eep, index, value):
+    '''Write the given 32-bit unsigned int to EEPROM memory'''
     addr = index * 4
     eep[addr:addr + 4] = struct.pack('<I', value)
     time.sleep(0.02) # wait for commit; 5ms needed - give it more?
 
 
 def read_u32(eep, index):
+    '''Read the given 32-bit unsigned int from EEPROM memory'''
     addr = index * 4
     return struct.unpack('<I', eep[addr:addr + 4])[0]
 
@@ -140,7 +142,7 @@ def write_session_data(eep, practice_seconds, play_seconds):
 
 
 def read_session_data(eep):
-    """Return a tuple of practice & play times (# of seconds) stored in EEPROM."""
+    """Return a tuple of practice & play times (# of seconds) from EEPROM."""
     prac = read_u32(eep, 0)
     play = read_u32(eep, 1)
     return prac, play
@@ -292,13 +294,15 @@ print("Version 2.alpha")
 supervisor.runtime.autoreload = False
 print(f"{supervisor.runtime.autoreload=}")
 
-showmem()
+# I was getting OOM errors around this, but I guess it was a fluke.
+# showmem()
+
 # The display.
 #
 display = display_144.TFT144Display(board.D5, board.D6, board.D9, board.D10, 
                                     # True, BG_FILE_NAME, 90)
                                     True, None, 90)
-showmem()
+# showmem()
 
 show_splash(display)
 
@@ -330,7 +334,7 @@ practice_not_play_mode = True
 # Set the colors of the labels accordingly
 set_display_practice_active(display, practice_not_play_mode)
 
-
+# Initialize I2C EEPROM storage.
 eeprom = adafruit_24lc32.EEPROM_I2C(board.I2C())
 
 # Load previous total time from EEPROM.
@@ -358,17 +362,20 @@ idle_led_blip_time = idle_start_time
 # A state machine to watch for the "reset" sequence.
 msm_reset = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_RESET)
 
+# FSM to advance the backlight
+msm_backlight = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_BACKLIGHT)
+
+# FSM to toggle practice/play mode
+msm_toggle_practice = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_TOGGLE_PRACTICE)
+
+
+# Unimplemented triggers
+
 # # A state machine to watch for the "toggle boot mode" sequence.
 # msm_toggle_boot = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_TOGGLE_BOOT)
 
-# Advance the backlight?
-msm_backlight = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_BACKLIGHT)
-
-# Toggle practice/play mode?
-msm_toggle_practice = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_TOGGLE_PRACTICE)
-
-# Display next background?
-msm_next_background = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_NEXT_BACKGROUND)
+# # Display next background?
+# msm_next_background = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_NEXT_BACKGROUND)
 
 
 # Main event loop. Does not exit.
