@@ -12,18 +12,11 @@ For CircuitPython, on the device known as
 "Adafruit Feather RP2040 with USB Type A Host" (whew!)
 (Adafruit Product ID: 5723)
 
-To force startup mode (see README file)
-    import microcontroller; microcontroller.nvm[0] = 0x12 # (18 decimal) for run mode
-    import microcontroller; microcontroller.nvm[0] = 0x34 # (52) # for dev mode
-  then
-    microcontroller.reset()
-  
-
     TODO:
 
     Not done:
-     - after switching dev/run mode, reboot mcu?
-     - show more info at startup? dev mode, uh?
+     - !!! when in play mode, going back to practice mode doesn't save play value.
+     - show more info at startup? 
      - save prac/play mode?
      - Use NVM instead of filesystem to persist practice time?
 
@@ -48,15 +41,18 @@ import gc
 import json
 import microcontroller
 import os
+import struct
 import supervisor
 import time
 import usb.core
 
 # adafruit libs
+import adafruit_24lc32
 import adafruit_datetime as datetime
 import adafruit_midi
 import adafruit_midi.midi_message
 import neopixel
+
 
 # FIXME: this seems clunky. can't we do this more succinctly?
 from adafruit_midi.control_change import ControlChange
@@ -69,21 +65,16 @@ import adafruit_usb_host_midi
 # Our libs
 import tft_144_display as display_144
 import midi_state_machine
-import midibit_defines as DEF
+# import midibit_defines as DEF
 
-MIDIBIT_VERSION_STRING = "2.0.1"
+MIDIBIT_VERSION_STRING = "2.0.2"
 
 # TODO: how does this affect responsiveness? buffering? what-all??
 MIDI_TIMEOUT = .1
 
 # Timeouts, in seconds.
-# Defaults will be changed if dev mode
 SESSION_TIMEOUT = 15
 DISPLAY_IDLE_TIMEOUT = 60 # for display blanking
-
-SETTINGS_NAME = "midibit_settings.text"
-SETTINGS_KEY_PRAC = "practice_seconds"
-SETTINGS_KEY_PLAY = "play_seconds"
 
 BG_FILE_NAME = "background.bmp" # default, to start with. FIXME
 BG_DIR = "/bmps/"
@@ -93,7 +84,7 @@ MIDI_TRIGGER_SEQ_PREFIX = (67, 67, 67, 63, 65, 65, 65, 62)
 
 # Post-trigger 'command' note
 MIDI_TRIGGER_SEQ_RESET = MIDI_TRIGGER_SEQ_PREFIX + (60,)           # middle C
-MIDI_TRIGGER_SEQ_TOGGLE_BOOT = MIDI_TRIGGER_SEQ_PREFIX + (62,)     # D above middle C
+# MIDI_TRIGGER_SEQ_TOGGLE_BOOT = MIDI_TRIGGER_SEQ_PREFIX + (62,)     # D above middle C
 MIDI_TRIGGER_SEQ_BACKLIGHT = MIDI_TRIGGER_SEQ_PREFIX + (64,)       # E " " "
 MIDI_TRIGGER_SEQ_TOGGLE_PRACTICE = MIDI_TRIGGER_SEQ_PREFIX + (65,) # F " " " 
 
@@ -108,39 +99,12 @@ INACTIVE_MODE_COLOR = 0x80_80_80
 
 
 neopixel_ = neopixel.NeoPixel(board.NEOPIXEL, 1)
+RUN_MODE_COLOR = (128, 0, 0)
+flash_color_ = RUN_MODE_COLOR # FIXME: no longer used
 def flash_led(seconds):
     neopixel_.fill(flash_color_)
     time.sleep(seconds)
     neopixel_.fill((0,0,0))
-
-
-def set_run_or_dev():
-    '''Set the NeoPixel state and some other globals; return dev mode flag'''
-
-    global SESSION_TIMEOUT
-    global DISPLAY_IDLE_TIMEOUT
-    global flash_color_
-
-    RUN_MODE_COLOR = (128, 0, 0)
-    DEV_MODE_COLOR = (0, 128, 0)
-    flash_color_ = RUN_MODE_COLOR
-
-    # Read the non-volatile memory for the dev mode set by boot.py.
-    is_dev_mode = False
-    if microcontroller.nvm[0] == DEF.MAGIC_NUMBER_DEV_MODE:
-        is_dev_mode = True
-    # print(f"{microcontroller.nvm[0]=} -> {is_dev_mode=} ({DEF.MAGIC_NUMBER_DEV_MODE=})")
-
-    if is_dev_mode:
-        flash_color_ = DEV_MODE_COLOR
-        neopixel_.fill(flash_color_)
-        SESSION_TIMEOUT = 5
-        DISPLAY_IDLE_TIMEOUT = 10
-        print(f"\nDEV MODE: Setting timeouts to {SESSION_TIMEOUT=}, {DISPLAY_IDLE_TIMEOUT=}\n")
-    else:
-        neopixel_.fill(flash_color_)
-        print(f"\nRUN MODE")
-    return is_dev_mode
 
 
 def as_hms(seconds):
@@ -156,52 +120,30 @@ def show_total_time(disp, practice, play):
     disp.set_text_2(as_hms(play))
 
 
-def write_session_data(practce_seconds, play_seconds):
-    '''Writes a string-ified version of the integer values to MCU's flash.
-    This will throw an exception if the filesystem isn't writable. Catch it higher up.'''
-    print(f"write_session_data: {practce_seconds=}, {play_seconds=}")
-
-    dict = {}
-    dict[SETTINGS_KEY_PRAC] = practce_seconds
-    dict[SETTINGS_KEY_PLAY] = play_seconds
-    
-    with open(SETTINGS_NAME, "w") as f:
-        json.dump(dict, f)
-
-    # with open(SETTINGS_NAME, "w") as f:
-    #     f.write(str(int(practce_seconds)) + "\n")
-    #     f.write(str(int(play_seconds)))
+def write_u32(eep, index, value):
+    addr = index * 4
+    eep[addr:addr + 4] = struct.pack('<I', value)
+    time.sleep(0.02) # wait for commit; 5ms needed - give it more?
 
 
-def read_session_data():
-    """Return a tuple of practice & play times (# of seconds) stored on MCU's flash"""
+def read_u32(eep, index):
+    addr = index * 4
+    return struct.unpack('<I', eep[addr:addr + 4])[0]
 
-    prac = play = 0
-    try:
-        with open(SETTINGS_NAME, "r") as f:
-            dict = json.load(f)
-        prac = dict[SETTINGS_KEY_PRAC]
-        play = dict[SETTINGS_KEY_PLAY]
-        print(f"read_session_data: {prac=}, {play=}")
-    except Exception as e:
-        print("No old session data? Continuing....")
-        print(f"{e}")
 
+def write_session_data(eep, practice_seconds, play_seconds):
+    '''Write the integer values to EEPROM.'''
+    print(f"write_session_data to EEPROM: {practice_seconds=}, {play_seconds=}")
+
+    write_u32(eep, 0, practice_seconds)
+    write_u32(eep, 1, play_seconds)
+
+
+def read_session_data(eep):
+    """Return a tuple of practice & play times (# of seconds) stored in EEPROM."""
+    prac = read_u32(eep, 0)
+    play = read_u32(eep, 1)
     return prac, play
-
-
-    # t1 = t2 = 0
-    # try:
-    #     with open(SETTINGS_NAME, "r") as f:
-    #         l1 = f.readline()
-    #         l2 = f.readline()
-    #     t1 = int(l1)
-    #     t2 = int(l2)
-    # except:
-    #     print("No old session data? Continuing....")
-
-    # # print(f"read_session_data: returning {t1=} {t2=}")
-    # return (t1, t2)
 
 
 def find_midi_device(disp):
@@ -297,30 +239,11 @@ def find_midi_device(disp):
     return midi_device
 
 
-def try_write_session_data(dev_mode, disp, practice_seconds, play_seconds):
-    '''Write the given elapsed time to the data file. Display errors as needed.'''
-    try:
-        write_session_data(int(practice_seconds), int(play_seconds))
-        display_message_for_a_bit(disp, "DATA SAVED")
+def try_write_session_data(eeprom, disp, practice_seconds, play_seconds):
+    '''Write the given elapsed time to EEPROM. Display errors as needed.'''
 
-    except Exception as e:
-
-        # we expect write errors in dev mode.
-        if dev_mode:
-            print("Can't write, as expected")
-            display_message_for_a_bit(disp, "FAILED TO SAVE - OK")
-
-        else:
-            print(f"Can't write! {e}")
-            display_message_for_a_bit(disp, "FAILED TO SAVE!")
-
-
-def toggle_boot_mode(disp):
-    nvm_dev_mode = microcontroller.nvm[0] == DEF.MAGIC_NUMBER_DEV_MODE
-    nvm_dev_mode = not nvm_dev_mode
-    microcontroller.nvm[0] = DEF.MAGIC_NUMBER_DEV_MODE if nvm_dev_mode else DEF.MAGIC_NUMBER_RUN_MODE
-    print(f"Setting {microcontroller.nvm[0]=} -> {nvm_dev_mode=}")
-    display_message_for_a_bit(disp, f"Dev: {nvm_dev_mode}")
+    write_session_data(eeprom, int(practice_seconds), int(play_seconds))
+    display_message_for_a_bit(disp, "DATA SAVED")
 
 
 def display_message_for_a_bit(disp, text, delay=2):
@@ -353,6 +276,11 @@ def main():
     pass
 
 
+def showmem():
+    gc.collect()
+    print(f"{gc.mem_free()=}")
+  
+
 # ------------------------------------------------------------------------------
 # ------------------------------------------------------------------------------
 print("Version 2.alpha")
@@ -364,10 +292,13 @@ print("Version 2.alpha")
 supervisor.runtime.autoreload = False
 print(f"{supervisor.runtime.autoreload=}")
 
+showmem()
 # The display.
 #
 display = display_144.TFT144Display(board.D5, board.D6, board.D9, board.D10, 
-                                    True, BG_FILE_NAME, 90)
+                                    # True, BG_FILE_NAME, 90)
+                                    True, None, 90)
+showmem()
 
 show_splash(display)
 
@@ -400,12 +331,11 @@ practice_not_play_mode = True
 set_display_practice_active(display, practice_not_play_mode)
 
 
-# Are we running in dev mode? Set some stuff.
-in_dev_mode = set_run_or_dev()
+eeprom = adafruit_24lc32.EEPROM_I2C(board.I2C())
 
-# Load previous total time from text file.
-prac_seconds, play_seconds = read_session_data()
-print(f"read_session_data: {prac_seconds=}, {play_seconds=}")
+# Load previous total time from EEPROM.
+prac_seconds, play_seconds = read_session_data(eeprom)
+print(f"Read session data from EEPROM: {prac_seconds=}, {play_seconds=}")
 
 show_total_time(display, prac_seconds, play_seconds)
 
@@ -428,8 +358,8 @@ idle_led_blip_time = idle_start_time
 # A state machine to watch for the "reset" sequence.
 msm_reset = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_RESET)
 
-# A state machine to watch for the "toggle boot mode" sequence.
-msm_toggle_boot = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_TOGGLE_BOOT)
+# # A state machine to watch for the "toggle boot mode" sequence.
+# msm_toggle_boot = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_TOGGLE_BOOT)
 
 # Advance the backlight?
 msm_backlight = midi_state_machine.midi_state_machine(MIDI_TRIGGER_SEQ_BACKLIGHT)
@@ -485,10 +415,10 @@ while True:
             # FIXME: still wrong for V2?
             if practice_not_play_mode:
                 print(f"* Force write: {prac_seconds+session_length=}, {play_seconds=}")
-                try_write_session_data(in_dev_mode, display, prac_seconds+session_length, play_seconds)
+                try_write_session_data(eeprom, display, prac_seconds+session_length, play_seconds)
             else:
                 print(f"* Force write: {prac_seconds=}, {play_seconds+session_length=}")
-                try_write_session_data(in_dev_mode, display, prac_seconds, play_seconds+session_length)
+                try_write_session_data(eeprom, display, prac_seconds, play_seconds+session_length)
 
             # TODO: end the session?
 
@@ -549,11 +479,11 @@ while True:
                 session_start_time = time.monotonic()
                 show_total_time(display, prac_seconds, play_seconds)
 
-                try_write_session_data(in_dev_mode, display, prac_seconds, play_seconds)
+                try_write_session_data(eeprom, display, prac_seconds, play_seconds)
 
-            elif msm_toggle_boot.note(msg.note):
-                print(f"* Got {MIDI_TRIGGER_SEQ_TOGGLE_BOOT=}")
-                toggle_boot_mode(display)
+            # elif msm_toggle_boot.note(msg.note):
+            #     print(f"* Got {MIDI_TRIGGER_SEQ_TOGGLE_BOOT=}")
+            #     toggle_boot_mode(display)
 
             elif msm_backlight.note(msg.note):
                 print(f"* Got {MIDI_TRIGGER_SEQ_BACKLIGHT=}")
@@ -580,7 +510,7 @@ while True:
             #     # don't update prac_seconds yet, but write the new value
             #     total_seconds_temp = prac_seconds + session_length
             #     print(f"* Force write: {prac_seconds=}, {total_seconds_temp=}")
-            #     try_write_session_data(display, total_seconds_temp)
+            #     try_write_session_data(eeprom, display, total_seconds_temp)
 
     # else:
     #     # print("  empty message")
@@ -602,7 +532,7 @@ while True:
             else:
                 play_seconds += session_length
 
-            try_write_session_data(in_dev_mode, display, prac_seconds, play_seconds)
+            try_write_session_data(eeprom, display, prac_seconds, play_seconds)
 
             # For idle screen timeout
             idle_start_time = time.monotonic()
